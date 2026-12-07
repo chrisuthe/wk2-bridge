@@ -1,0 +1,232 @@
+# WK2 Bridge - baseline bring-up config for the M5Stack PowerHub (C148/K148).
+#
+# Scope: get the board on Wi-Fi, prove OTA + logs, expose the PowerHub's power
+# telemetry, and load the CAN stack in LISTEN-ONLY so the vehicle wiring can be
+# proven later with the frame counter. NOT yet connected to the Jeep.
+#
+# Hardware notes (from docs.m5stack.com/en/core/PowerHub):
+#   CAN   : G39 = MCU_CAN_TXD, G40 = MCU_CAN_RXD
+#   RS485 : G8 TXD / G17 RXD / G18 DIR   (unused here)
+#   STM32 : G45 = SYS_SDA, G48 = SYS_SCL  <- all INA226s, charger and RTC live
+#           behind the STM32G031, so power telemetry comes from M5Stack's
+#           `powerhub` external component, not from ESPHome i2c sensors.
+#   User button: G11 (active low).  ESP32-S3-WROOM-1U = EXTERNAL ANTENNA required.
+
+substitutions:
+  device_name: wk2-bridge
+  friendly_name: WK2 Bridge
+  # Interior bus is 125k; CAN-C is 500k. Change when we move the tap.
+  can_bit_rate: 125kbps
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: Jeep WK2 CAN bridge (baseline - not yet on the vehicle bus)
+  project:
+    name: chrisuthe.wk2-bridge
+    version: 0.1.0-baseline
+  on_boot:
+    priority: -100
+    then:
+      # Seed system time from the PowerHub's RX8130CE RTC before the network is up.
+      - powerhub.read_time:
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: DEBUG
+
+# Baseline uses the native API so the ESPHome dashboard shows live logs.
+# The production build switches to MQTT only (design section 3) - when it does,
+# `api:` must be removed or ESPHome reboots every 15 minutes.
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Recovery AP: matters once this lives under a dash.
+  ap:
+    ssid: ${device_name}-fallback
+    password: !secret ap_password
+
+captive_portal:
+
+# STM32 coprocessor link. GPIO45 is a strapping pin, hence the override.
+i2c:
+  sda:
+    number: GPIO45
+    ignore_strapping_warning: true
+  scl: GPIO48
+
+external_components:
+  - source: github://m5stack/esphome-yaml/components@main
+    components: [powerhub]
+    refresh: 0s
+
+powerhub:
+  id: hub
+  update_interval: 10s
+
+time:
+  # Onboard RTC - survives power loss, which the parked-car logic will want.
+  - platform: powerhub
+    id: rtc_time
+    update_interval: never
+  - platform: sntp
+    id: net_time
+    on_time_sync:
+      then:
+        - powerhub.write_time:
+
+globals:
+  - id: can_rx_total
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: can_rx_last_total
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: can_last_id
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+# LISTENONLY: the controller never ACKs and cannot transmit. Rule 1 of the design.
+canbus:
+  - platform: esp32_can
+    id: vehicle_can
+    # Required by the component even though LISTENONLY can never transmit.
+    can_id: 0x7FF
+    tx_pin: GPIO39
+    rx_pin: GPIO40
+    bit_rate: ${can_bit_rate}
+    mode: LISTENONLY
+    on_frame:
+      # can_id 0 with mask 0 matches every frame on the bus.
+      - can_id: 0
+        can_id_mask: 0
+        use_extended_id: false
+        then:
+          - lambda: |-
+              id(can_rx_total) += 1;
+              id(can_last_id) = can_id;
+
+binary_sensor:
+  - platform: gpio
+    name: User button
+    entity_category: diagnostic
+    pin:
+      number: GPIO11
+      inverted: true
+  - platform: powerhub
+    button:
+      name: PMU button
+      entity_category: diagnostic
+
+sensor:
+  - platform: powerhub
+    battery_voltage:
+      name: Battery voltage
+      id: bat_v
+    battery_current:
+      name: Battery current
+      id: bat_i
+    battery_level:
+      name: Battery level
+      id: bat_pct
+    can_voltage:
+      name: CAN port voltage
+    can_current:
+      name: CAN port current
+    usb_voltage:
+      name: USB voltage
+    usb_current:
+      name: USB current
+
+  - platform: template
+    name: CAN frames received
+    id: can_total
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: 'return (float) id(can_rx_total);'
+
+  - platform: template
+    name: CAN frame rate
+    id: can_fps
+    unit_of_measurement: frames/s
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      uint32_t total = id(can_rx_total);
+      float fps = (total - id(can_rx_last_total)) / 10.0f;
+      id(can_rx_last_total) = total;
+      return fps;
+
+  - platform: uptime
+    name: Uptime
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: powerhub
+    charge_status:
+      name: Charge status
+    vin_status:
+      name: External input power
+  - platform: template
+    name: Last CAN ID
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      char buf[12];
+      snprintf(buf, sizeof(buf), "0x%03X", (unsigned) id(can_last_id));
+      return {buf};
+  - platform: version
+    name: ESPHome version
+    entity_category: diagnostic
+
+switch:
+  # Measurement circuit - the INA226 readings are meaningless without it.
+  - platform: powerhub
+    channel: VAMETER
+    name: Measurement power
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: powerhub
+    channel: CHARGE
+    name: Battery charging
+    restore_mode: RESTORE_DEFAULT_ON
+  # Powers the RS485/CAN interface. Start OFF; turn on only if the frame counter
+  # stays at zero once the bus is wired, to test whether the transceiver needs it.
+  - platform: powerhub
+    channel: RS485_CAN
+    name: RS485 and CAN interface power
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: restart
+    name: Restart
+    entity_category: diagnostic
+
+# DELIBERATELY ABSENT: the `rs485_can_direction` switch and the
+# rs485_can_output_voltage / rs485_can_current_limit numbers. Those push power OUT
+# of the XT30 CAN port. That must never point at the Jeep's bus, so the controls
+# are not exposed at all.
